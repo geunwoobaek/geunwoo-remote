@@ -254,10 +254,10 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
     /** Old `screen:` key → transcript key, for a phone answer sent to a card before it moved. */
     const movedKeys = new Map<string, string>();
     /**
-     * The last screen read while waiting: skipped while the same request is open and no transcript
-     * (the session's or a subagent's) has grown. `seen` is their total line count.
+     * The last screen read while waiting: skipped while the same request is open and `seenFor` it
+     * is unchanged.
      */
-    let lastSeen: { key: string; seen: number } | null = null;
+    let lastSeen: { key: string; seen: string } | null = null;
     let queue: Promise<unknown> = Promise.resolve();
 
     function enqueue<T>(job: () => Promise<T>): Promise<T> {
@@ -273,6 +273,20 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
         } catch {
             return [];
         }
+    }
+
+    /**
+     * What must change before the screen is read again while `request` stays open: the session's
+     * transcript length, and for a subagent dialog also the unanswered calls of every subagent (a
+     * new dialog, from any subagent, comes with a new call). Lines other subagents keep writing
+     * meanwhile do not count: each read opens a hidden `claude attach`.
+     */
+    function seenFor(request: OpenRequest, entries: unknown[], subagents: SubagentTranscript[]): string {
+        if (!request.subagentDialog) {
+            return String(entries.length);
+        }
+        const pending = subagents.flatMap((subagent) => findPendingToolUses(subagent.entries).map((call) => `${subagent.id}:${call.id}`));
+        return `${entries.length}|${pending.join(',')}`;
     }
 
     /** The entries holding the request's call: its subagent's transcript ([] once gone), else the session's. */
@@ -556,10 +570,10 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
         const status = deps.readStatus();
         const entries = deps.readEntries();
         const subagents = status === 'waiting' || [...open.values()].some((request) => request.subagentDialog) ? readSubagents() : [];
-        const seen = subagents.reduce((total, subagent) => total + (subagent.parsed ?? subagent.entries.length), entries.length);
         let shown: string | null = null;
         if (status === 'waiting') {
-            if (lastSeen !== null && lastSeen.seen === seen && open.has(lastSeen.key)) {
+            const last = lastSeen === null ? undefined : open.get(lastSeen.key);
+            if (last !== undefined && lastSeen?.seen === seenFor(last, entries, subagents)) {
                 // Same open request, nothing written since: the dialog has not changed.
                 return;
             }
@@ -569,7 +583,8 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
                 return;
             }
             shown = observe(screen, entries, subagents);
-            lastSeen = shown === null ? null : { key: shown, seen };
+            const request = shown === null ? undefined : open.get(shown);
+            lastSeen = shown === null || request === undefined ? null : { key: shown, seen: seenFor(request, entries, subagents) };
         } else {
             lastSeen = null;
         }

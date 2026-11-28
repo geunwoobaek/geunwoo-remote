@@ -514,7 +514,7 @@ const SUBAGENT_TRANSCRIPT_KEEP_LINES = 500;
  * `SUBAGENT_TRANSCRIPT_MAX_AGE_MS` are skipped (and dropped from the cache). A missing folder
  * reads as no subagents.
  */
-function createSubagentTranscriptReader(cwd: string): { read(sessionId: string): SubagentTranscript[] } {
+export function createSubagentTranscriptReader(cwd: string): { read(sessionId: string): SubagentTranscript[] } {
     const cached = new Map<string, { tail: JsonlTail; entries: unknown[]; parsed: number }>();
     return {
         read(sessionId) {

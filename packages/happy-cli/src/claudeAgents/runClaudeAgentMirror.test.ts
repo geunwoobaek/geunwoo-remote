@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AttachTerminal } from './attachTerminal';
 import type { Metadata } from '@/api/types';
-import { anyUndelivered, BACKFILL_LINES, BACKFILL_MAX_LINES, buildMirrorMetadata, decideAgentChange, entriesAfter, isInterruptMarker, mirrorTag, parseMacSettingsChange, resetMirrorMetadata, serializeTerminalOpens, settingsAnswer, settleStaleRequests, shouldAbortReuse, transcriptLineModel, uploadStart, withMacSettings, withTranscriptModel } from './runClaudeAgentMirror';
+import { anyUndelivered, BACKFILL_LINES, createSubagentTranscriptReader, BACKFILL_MAX_LINES, buildMirrorMetadata, decideAgentChange, entriesAfter, isInterruptMarker, mirrorTag, parseMacSettingsChange, resetMirrorMetadata, serializeTerminalOpens, settingsAnswer, settleStaleRequests, shouldAbortReuse, transcriptLineModel, uploadStart, withMacSettings, withTranscriptModel } from './runClaudeAgentMirror';
 import type { ClaudeAgent } from './types';
 
 const agent = (overrides: Partial<ClaudeAgent> = {}): ClaudeAgent => ({
@@ -511,5 +514,62 @@ describe('claude-agent-settings', () => {
         expect(unsupported.ok).toBe(false);
         expect(failed.ok).toBe(false);
         expect(unsupported).not.toEqual(failed);
+    });
+});
+
+describe('createSubagentTranscriptReader', () => {
+    let configDir: string;
+    let previous: string | undefined;
+    const cwd = '/Users/tester/project';
+    const sessionId = '11111111-2222-3333-4444-555555555555';
+    let subagentsDir: string;
+    const line = (n: number) => `${JSON.stringify({ type: 'user', message: { role: 'user', content: `line ${n}` } })}\n`;
+
+    beforeEach(() => {
+        previous = process.env.CLAUDE_CONFIG_DIR;
+        configDir = mkdtempSync(join(tmpdir(), 'subagent-reader-'));
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+        const projectDir = join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9-]/g, '-'));
+        subagentsDir = join(projectDir, sessionId, 'subagents');
+        mkdirSync(subagentsDir, { recursive: true });
+        writeFileSync(join(projectDir, `${sessionId}.jsonl`), line(0));
+    });
+
+    afterEach(() => {
+        if (previous === undefined) {
+            delete process.env.CLAUDE_CONFIG_DIR;
+        } else {
+            process.env.CLAUDE_CONFIG_DIR = previous;
+        }
+        rmSync(configDir, { recursive: true, force: true });
+    });
+
+    it('reads each subagent transcript, then only what was appended, counting every parsed line', () => {
+        writeFileSync(join(subagentsDir, 'agent-a1.jsonl'), line(1) + line(2));
+        writeFileSync(join(subagentsDir, 'agent-a1.meta.json'), '{}');
+        const reader = createSubagentTranscriptReader(cwd);
+        const first = reader.read(sessionId);
+        expect(first.map((s) => [s.id, s.entries.length, s.parsed])).toEqual([['a1', 2, 2]]);
+        appendFileSync(join(subagentsDir, 'agent-a1.jsonl'), line(3));
+        expect(reader.read(sessionId).map((s) => [s.id, s.entries.length, s.parsed])).toEqual([['a1', 3, 3]]);
+    });
+
+    it('skips transcripts untouched for a day and reads none without a subagents folder', () => {
+        const old = join(subagentsDir, 'agent-old.jsonl');
+        writeFileSync(old, line(1));
+        const dayAndMore = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
+        utimesSync(old, dayAndMore, dayAndMore);
+        expect(createSubagentTranscriptReader(cwd).read(sessionId)).toEqual([]);
+        rmSync(subagentsDir, { recursive: true, force: true });
+        expect(createSubagentTranscriptReader(cwd).read(sessionId)).toEqual([]);
+    });
+
+    it('starts a long transcript near its end and keeps its last 500 lines', () => {
+        const many = Array.from({ length: 12_000 }, (_, n) => line(n)).join('');
+        writeFileSync(join(subagentsDir, 'agent-big.jsonl'), many);
+        const [big] = createSubagentTranscriptReader(cwd).read(sessionId);
+        expect(big.entries.length).toBe(500);
+        expect(big.parsed).toBeLessThan(12_000);
+        expect(JSON.stringify(big.entries.at(-1))).toContain('line 11999');
     });
 });

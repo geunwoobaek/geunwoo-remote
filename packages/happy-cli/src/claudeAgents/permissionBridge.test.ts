@@ -1320,6 +1320,33 @@ describe('createPermissionBridge: dialogs a subagent asks', () => {
         expect(h.state.completedRequests?.toolu_sub_bash).toMatchObject({ status: 'approved', decision: 'approved' });
     });
 
+    it('does not read the screen again while other subagents only write lines', async () => {
+        const subagent: SubagentTranscript = { id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: SUB_BASH })], parsed: 2 };
+        const chatty = (parsed: number): SubagentTranscript => ({ id: 'a2', entries: [userText(`line ${parsed}`)], parsed });
+        const { h, bridge } = setup({ screen: subagentBashScreen(), entries: parentAgentCall(), subagents: [subagent, chatty(1)] });
+        await bridge.tick();
+        expect(h.state.requests?.toolu_sub_bash).toBeDefined();
+        for (let parsed = 2; parsed < 6; parsed += 1) {
+            h.subagents = [subagent, chatty(parsed)];
+            await bridge.tick();
+        }
+        expect(h.opened).toBe(1);
+
+        // A new call from the other subagent can be a new dialog: read again.
+        h.subagents = [subagent, { id: 'a2', entries: [userText('go'), toolUse('toolu_a2', 'Read', { file_path: '/Users/tester/project/x' })], parsed: 7 }];
+        await bridge.tick();
+        expect(h.opened).toBe(2);
+    });
+
+    it('does not read the screen again for a main dialog while subagents write', async () => {
+        const { h, bridge } = setup({ screen: screen('permission-write'), entries: [userText('go'), toolUse('toolu_write', 'Write', writeInput)], subagents: [] });
+        await bridge.tick();
+        expect(h.state.requests?.toolu_write).toBeDefined();
+        h.subagents = [{ id: 'a1', entries: [userText('go'), toolUse('toolu_a1', 'Read', { file_path: '/Users/tester/project/x' })], parsed: 2 }];
+        await bridge.tick();
+        expect(h.opened).toBe(1);
+    });
+
     it('does not read subagent transcripts while the session is not waiting and no subagent request is open', async () => {
         const { h, bridge } = setup({ screen: screen('input-empty'), status: 'busy' });
         await bridge.tick();
