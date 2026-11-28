@@ -24,6 +24,11 @@ the way the phone does: Shift+Tab for the permission mode, `/model` and the pick
 session only") for the model and effort. Rows above the first prompt were blanked (rows kept), the
 session name became `demo-agent` and the usage numbers were replaced.
 
+The two `permission-subagent-*` files below `permission-subagent` are plain `capture-pane -p` captures of
+`claude attach` (120×40) to a throwaway background session (Claude Code 2.1.322, Haiku, `--safe-mode`,
+`--settings` asking for Bash and Write) whose general-purpose subagent made both calls in one message.
+The scratch folder became `/Users/tester/project`, the cwd `/Users/tester`, and the session name `demo-agent`.
+
 `input-empty-bg-agents` is a `capture-pane -e` capture of a plain interactive session (Claude Code
 2.1.322, Haiku, the same non-safe-mode setup as the `*-live` files) that had started three background
 subagents; the session name was replaced by `demo-agent-background-1`.
@@ -56,6 +61,8 @@ rows).
 | `permission-bash` | Bash permission for a long command that wraps (`1. Yes / 2. No`) |
 | `permission-bash-short` | Bash permission for a one-line command |
 | `permission-subagent` | Write permission asked by a subagent (`· from the general-purpose agent`) |
+| `permission-subagent-bash-rm` | a subagent's `cd … && rm -f a-*/b/*` asked with Claude Code's `Dangerous rm operation` warning block, while its parallel Write waits |
+| `permission-subagent-write-parallel` | the same subagent's Write, asked right after the Bash was answered |
 | `question-single` | lone single-select AskUserQuestion |
 | `question-multi` | first of two questions, multi-select, untouched |
 | `question-multi-toggled` | the same after toggling options 1 and 3 |

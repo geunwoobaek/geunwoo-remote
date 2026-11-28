@@ -6,7 +6,7 @@ import type { PermissionResponse } from '@/claude/utils/permissionHandler';
 import type { AttachKey, AttachTerminal } from './attachTerminal';
 import { guardUserPane, paneShowsAgent } from './cmuxTerminal';
 import { DIALOG_KEY_GAP_MS, dialogFingerprint } from './dialogs';
-import { createPermissionBridge } from './permissionBridge';
+import { createPermissionBridge, type SubagentTranscript } from './permissionBridge';
 import type { ClaudeAgent, ClaudeAgentStatus } from './types';
 
 const screen = (name: string): string => readFileSync(join(__dirname, '__fixtures__', 'screens', `${name}.txt`), 'utf8');
@@ -65,6 +65,10 @@ const pizzaQuestions = {
 type Harness = {
     status: ClaudeAgentStatus | null;
     entries: unknown[];
+    /** The session's subagent transcripts. */
+    subagents: SubagentTranscript[];
+    /** How many times the bridge read them. */
+    subagentReads: number;
     screen: string;
     state: AgentState;
     notified: string[];
@@ -97,10 +101,12 @@ function keyName(key: AttachKey): string {
  * `guardAgents`: hand out the user's pane the way the mirror does for agent `a1`, usable only
  * while its screen names that agent's session among these listed agents.
  */
-function setup(initial: { status?: ClaudeAgentStatus | null; entries?: unknown[]; screen: string; cwd?: string; userScreen?: string; guardAgents?: ClaudeAgent[] }) {
+function setup(initial: { status?: ClaudeAgentStatus | null; entries?: unknown[]; subagents?: SubagentTranscript[]; screen: string; cwd?: string; userScreen?: string; guardAgents?: ClaudeAgent[] }) {
     const h: Harness = {
         status: initial.status === undefined ? 'waiting' : initial.status,
         entries: initial.entries ?? [userText('start')],
+        subagents: initial.subagents ?? [],
+        subagentReads: 0,
         screen: initial.screen,
         state: {},
         notified: [],
@@ -171,6 +177,10 @@ function setup(initial: { status?: ClaudeAgentStatus | null; entries?: unknown[]
     const bridge = createPermissionBridge({
         readStatus: () => h.status,
         readEntries: () => h.entries,
+        readSubagentEntries: () => {
+            h.subagentReads += 1;
+            return h.subagents;
+        },
         openTerminal: async () => {
             if (h.failOpen) {
                 throw new Error('no tmux');
@@ -611,16 +621,17 @@ describe('createPermissionBridge answer', () => {
         expect(h.state.completedRequests?.toolu_write).toMatchObject({ status: 'canceled', reason: 'answer-on-mac' });
     });
 
-    it('answer refuses when the pending tool is Task', async () => {
+    it('never answers the pending Task call for a subagent dialog; the dialog is read off the screen', async () => {
         const { h, bridge } = setup({ screen: screen('permission-subagent'), entries: [userText('delegate'), toolUse('toolu_task', 'Task', { prompt: 'write sub-note.txt' })] });
         await bridge.tick();
         const key = onlyRequestKey(h.state);
         expect(key).toMatch(/^screen:/);
-        expect(h.state.requests?.[key]).toMatchObject({ tool: 'Unknown' });
+        expect(h.state.requests?.[key]).toMatchObject({ tool: 'Write', arguments: { file_path: 'project/sub-note.txt' } });
 
-        expect(await bridge.answer(response(key, true))).toBe('refused');
         expect(await bridge.answer(response('toolu_task', true))).toBe('refused');
         expect(typing(h.log)).toEqual([]);
+        expect(await bridge.answer(response(key, true))).toBe('typed');
+        expect(typing(h.log)).toEqual(['press:1']);
     });
 
     it('answer refuses when the dialog fingerprint changed', async () => {
@@ -1130,5 +1141,189 @@ describe('createPermissionBridge with the user pane guarded by the session name'
 
         expect(pressesOnPane(h)).toEqual([]);
         expect(h.log.slice(-3)).toEqual(['open', 'press:1', 'close']);
+    });
+});
+
+/** The parent's call that launched the subagents, as the session's transcript shows it. */
+const parentAgentCall = (): unknown[] => [userText('delegate'), toolUse('toolu_task', 'Agent', { prompt: 'write sub-note.txt' })];
+const SUB_NOTE = '/Users/tester/project/sub-note.txt';
+const SUB_BASH = "printf 'jarvis capture check with some padding text to make it long\\n' > /Users/tester/project/bash-out.txt && ls -la /Users/tester/project";
+
+/**
+ * Hand-derived (not captured): the captured Bash dialog as a subagent asks it, with Claude Code's
+ * `rm` warning in place of the permission-rule note. The header suffix and the warning are as a
+ * subagent's `cd … && rm …` dialog showed them on the Mac (2026-11-29 screenshot).
+ */
+function subagentBashScreen(): string {
+    const derived = screen('permission-bash')
+        .replace(' Bash command\n', ' Bash command · from the general-purpose agent\n')
+        .replace(
+            ' Permission rule Bash requires confirmation for this command.\n /permissions to update rules\n',
+            " Dangerous rm operation on 'rerun-*/out19/*': Claude Code can't follow the directory changes in\n this command, so it can't tell what that would remove\n",
+        );
+    expect(derived).toContain('· from the general-purpose agent');
+    expect(derived).toContain('Dangerous rm operation');
+    return derived;
+}
+
+describe('createPermissionBridge: dialogs a subagent asks', () => {
+    it('publishes a subagent Write dialog under the call in that subagent transcript and types 1 for an approval', async () => {
+        const { h, bridge } = setup({
+            screen: screen('permission-subagent'),
+            entries: parentAgentCall(),
+            subagents: [
+                { id: 'idle', entries: [userText('other'), toolUse('toolu_other', 'Read', { file_path: '/Users/tester/project/x' }), toolResult('toolu_other', 'x')] },
+                { id: 'a1', entries: [userText('write it'), toolUse('toolu_sub_write', 'Write', { file_path: SUB_NOTE, content: 'sub' })] },
+            ],
+        });
+        await bridge.tick();
+
+        expect(onlyRequestKey(h.state)).toBe('toolu_sub_write');
+        expect(h.state.requests?.toolu_sub_write).toMatchObject({ tool: 'Write', arguments: { file_path: SUB_NOTE, content: 'sub' } });
+        expect(h.notified).toEqual(['Write']);
+
+        expect(await bridge.answer(response('toolu_sub_write', true))).toBe('typed');
+        expect(typing(h.log)).toEqual(['press:1']);
+        expect(h.state.completedRequests?.toolu_sub_write).toMatchObject({ status: 'approved', decision: 'approved', toolUseId: 'toolu_sub_write' });
+    });
+
+    it('real capture: a subagent asks about its Bash while its parallel Write waits, then about the Write', async () => {
+        const rm = 'cd /Users/tester/project && rm -f a-*/b/*';
+        // Measured: the subagent made both calls in one message; Claude Code asked about the Bash first.
+        const parallel = {
+            type: 'assistant',
+            cwd: CWD,
+            message: {
+                id: 'msg_sub',
+                role: 'assistant',
+                content: [
+                    { type: 'tool_use', id: 'toolu_rm', name: 'Bash', input: { command: rm, description: 'Delete files matching a-*/b/* in the repro directory' } },
+                    { type: 'tool_use', id: 'toolu_note', name: 'Write', input: { file_path: SUB_NOTE, content: 'sub' } },
+                ],
+            },
+        };
+        const subagent: SubagentTranscript = { id: 'a5f86cd64ac4f595f', entries: [userText('run it'), parallel] };
+        const { h, bridge } = setup({ screen: screen('permission-subagent-bash-rm'), entries: parentAgentCall(), subagents: [subagent] });
+        await bridge.tick();
+        expect(onlyRequestKey(h.state)).toBe('toolu_rm');
+        expect(h.state.requests?.toolu_rm).toMatchObject({ tool: 'Bash', arguments: { command: rm } });
+        expect(await bridge.answer(response('toolu_rm', true))).toBe('typed');
+        expect(typing(h.log)).toEqual(['press:1']);
+
+        h.subagents = [{ id: subagent.id, entries: [...subagent.entries, toolResult('toolu_rm', '')] }];
+        h.screen = screen('permission-subagent-write-parallel');
+        await bridge.tick();
+        expect(h.state.requests?.toolu_note).toMatchObject({ tool: 'Write', arguments: { file_path: SUB_NOTE } });
+        expect(await bridge.answer(response('toolu_note', false))).toBe('typed');
+        expect(typing(h.log).slice(-1)).toEqual(['press:3']);
+    });
+
+    it('types the No option for a denial of a subagent Bash dialog', async () => {
+        const { h, bridge } = setup({
+            screen: subagentBashScreen(),
+            entries: parentAgentCall(),
+            subagents: [{ id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: SUB_BASH })] }],
+        });
+        await bridge.tick();
+        expect(h.state.requests?.toolu_sub_bash).toMatchObject({ tool: 'Bash', arguments: { command: SUB_BASH } });
+
+        expect(await bridge.answer(response('toolu_sub_bash', false))).toBe('typed');
+        expect(typing(h.log)).toEqual(['press:2']);
+        expect(h.state.completedRequests?.toolu_sub_bash).toMatchObject({ status: 'denied' });
+    });
+
+    it('reads the dialog off the screen when two subagents ask the same thing, and types the answer', async () => {
+        const call = (id: string) => [userText('write it'), toolUse(id, 'Write', { file_path: SUB_NOTE, content: 'sub' })];
+        const { h, bridge } = setup({
+            screen: screen('permission-subagent'),
+            entries: parentAgentCall(),
+            subagents: [{ id: 'a1', entries: call('toolu_one') }, { id: 'a2', entries: call('toolu_two') }],
+        });
+        await bridge.tick();
+        const key = onlyRequestKey(h.state);
+        expect(key).toMatch(/^screen:/);
+        expect(h.state.requests?.[key]).toMatchObject({ tool: 'Write', arguments: { file_path: 'project/sub-note.txt' } });
+
+        expect(await bridge.answer(response(key, false))).toBe('typed');
+        expect(typing(h.log)).toEqual(['press:3']);
+    });
+
+    it('completes a screen-read subagent dialog from the result a Mac answer wrote', async () => {
+        const call = (id: string) => [userText('write it'), toolUse(id, 'Write', { file_path: SUB_NOTE, content: 'sub' })];
+        const { h, bridge } = setup({
+            screen: screen('permission-subagent'),
+            entries: parentAgentCall(),
+            subagents: [{ id: 'a1', entries: call('toolu_one'), parsed: 2 }, { id: 'a2', entries: call('toolu_two'), parsed: 2 }],
+        });
+        await bridge.tick();
+        const key = onlyRequestKey(h.state);
+        h.screen = screen('input-empty');
+        h.status = 'idle';
+        h.subagents = [{ id: 'a1', entries: [...call('toolu_one'), toolResult('toolu_one', REJECTED, true)], parsed: 3 }, h.subagents[1]];
+        await bridge.tick();
+
+        expect(h.state.requests?.[key]).toBeUndefined();
+        expect(h.state.completedRequests?.[key]).toMatchObject({ status: 'denied', decision: 'denied' });
+    });
+
+    it('reads the dialog off the screen when the subagent pending call is about another command', async () => {
+        const { h, bridge } = setup({
+            screen: subagentBashScreen(),
+            entries: parentAgentCall(),
+            subagents: [{ id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: `${SUB_BASH} && rm -rf /Users/tester/project` })] }],
+        });
+        await bridge.tick();
+        const key = onlyRequestKey(h.state);
+        expect(key).toMatch(/^screen:/);
+        expect(h.state.requests?.[key]).toMatchObject({ tool: 'Bash' });
+        expect(String((h.state.requests?.[key]?.arguments as { command?: unknown }).command)).not.toContain('rm -rf');
+    });
+
+    it('never takes a subagent call for a main dialog, nor a main call for a subagent dialog', async () => {
+        const main = setup({
+            screen: screen('permission-bash'),
+            subagents: [{ id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: SUB_BASH })] }],
+        });
+        await main.bridge.tick();
+        expect(onlyRequestKey(main.h.state)).not.toBe('toolu_sub_bash');
+
+        const sub = setup({ screen: subagentBashScreen(), entries: [userText('run it'), toolUse('toolu_main_bash', 'Bash', { command: SUB_BASH })] });
+        await sub.bridge.tick();
+        expect(onlyRequestKey(sub.h.state)).toMatch(/^screen:/);
+        expect(await sub.bridge.answer(response('toolu_main_bash', true))).toBe('refused');
+        expect(typing(sub.h.log)).toEqual([]);
+    });
+
+    it('refuses the answer once the subagent call was answered on the Mac', async () => {
+        const subagent: SubagentTranscript = { id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: SUB_BASH })] };
+        const { h, bridge } = setup({ screen: subagentBashScreen(), entries: parentAgentCall(), subagents: [subagent] });
+        await bridge.tick();
+        h.subagents = [{ id: 'a1', entries: [...subagent.entries, toolResult('toolu_sub_bash', 'done')] }];
+
+        expect(await bridge.answer(response('toolu_sub_bash', true))).toBe('refused');
+        expect(typing(h.log)).toEqual([]);
+    });
+
+    it('waits for the tool result of a subagent call approved on the Mac while the session is idle', async () => {
+        const subagent: SubagentTranscript = { id: 'a1', entries: [userText('run it'), toolUse('toolu_sub_bash', 'Bash', { command: SUB_BASH })] };
+        const { h, bridge } = setup({ screen: subagentBashScreen(), entries: parentAgentCall(), subagents: [subagent] });
+        await bridge.tick();
+        h.status = 'idle';
+        for (let i = 0; i < 10; i += 1) {
+            await bridge.tick();
+        }
+        expect(h.state.requests?.toolu_sub_bash).toBeDefined();
+
+        h.subagents = [{ id: 'a1', entries: [...subagent.entries, toolResult('toolu_sub_bash', 'done')] }];
+        await bridge.tick();
+        expect(h.state.requests?.toolu_sub_bash).toBeUndefined();
+        expect(h.state.completedRequests?.toolu_sub_bash).toMatchObject({ status: 'approved', decision: 'approved' });
+    });
+
+    it('does not read subagent transcripts while the session is not waiting and no subagent request is open', async () => {
+        const { h, bridge } = setup({ screen: screen('input-empty'), status: 'busy' });
+        await bridge.tick();
+        await bridge.tick();
+        expect(h.subagentReads).toBe(0);
     });
 });

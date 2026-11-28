@@ -17,7 +17,7 @@
  * bridge share one terminal at a time (see `serializeTerminalOpens`).
  */
 
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -47,7 +47,7 @@ import { findAgentSurface, guardUserPane, openCmuxTerminal, paneShowsAgent, user
 import { screenSessionName } from './dialogs';
 import { createEchoFilter, createInputDelivery, type ConfigureResult, type DeliveryResult, type MacSettings, type MacSettingsChange } from './inputDelivery';
 import { MAC_EFFORT_LEVELS, MAC_PERMISSION_MODES, pickerLabelOf, type MacEffortLevel, type MacPermissionMode } from './macSettings';
-import { createPermissionBridge } from './permissionBridge';
+import { createPermissionBridge, type SubagentTranscript } from './permissionBridge';
 import { findToolUseOutcome, parseTranscriptLines, readSessionStatus } from './transcript';
 import type { ClaudeAgent, ClaudeAgentStatus } from './types';
 
@@ -499,6 +499,74 @@ function createTranscriptReader(cwd: string): { read(sessionId: string): unknown
     };
 }
 
+/** Subagent transcripts untouched for longer than this are left out: their calls are long answered. */
+const SUBAGENT_TRANSCRIPT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** A subagent transcript is first read from this far before its end: a busy session has hundreds of megabytes of them. */
+const SUBAGENT_TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+/** The lines kept per subagent transcript: the pending call, its result and the cwd sit at the end. */
+const SUBAGENT_TRANSCRIPT_KEEP_LINES = 500;
+
+/**
+ * Reads the session's subagent transcripts (`<project>/<sessionId>/subagents/agent-<id>.jsonl`)
+ * for the bridge, each parsed only past what an earlier read already parsed, like
+ * `createTranscriptReader`, starting `SUBAGENT_TRANSCRIPT_TAIL_BYTES` before the end and keeping
+ * the last `SUBAGENT_TRANSCRIPT_KEEP_LINES` lines. Files not written for
+ * `SUBAGENT_TRANSCRIPT_MAX_AGE_MS` are skipped (and dropped from the cache). A missing folder
+ * reads as no subagents.
+ */
+function createSubagentTranscriptReader(cwd: string): { read(sessionId: string): SubagentTranscript[] } {
+    const cached = new Map<string, { tail: JsonlTail; entries: unknown[]; parsed: number }>();
+    return {
+        read(sessionId) {
+            const dir = join(findSessionProjectDir(cwd, sessionId), sessionId, 'subagents');
+            let names: string[];
+            try {
+                names = readdirSync(dir).filter((name) => /^agent-.+\.jsonl$/.test(name));
+            } catch {
+                cached.clear();
+                return [];
+            }
+            const now = Date.now();
+            const result: SubagentTranscript[] = [];
+            const live = new Set<string>();
+            for (const name of names) {
+                const file = join(dir, name);
+                let modified: number;
+                try {
+                    modified = statSync(file).mtimeMs;
+                } catch {
+                    continue;
+                }
+                if (now - modified > SUBAGENT_TRANSCRIPT_MAX_AGE_MS) {
+                    continue;
+                }
+                live.add(file);
+                let entry = cached.get(file);
+                if (entry === undefined) {
+                    entry = { tail: openJsonlTail(file, { startWithin: SUBAGENT_TRANSCRIPT_TAIL_BYTES }), entries: [], parsed: 0 };
+                    cached.set(file, entry);
+                }
+                const { lines, reset } = entry.tail.readNew();
+                if (reset) {
+                    entry.entries = [];
+                }
+                if (lines.length > 0) {
+                    const parsed = parseTranscriptLines(lines);
+                    entry.parsed += parsed.length;
+                    entry.entries = entry.entries.concat(parsed).slice(-SUBAGENT_TRANSCRIPT_KEEP_LINES);
+                }
+                result.push({ id: name.replace(/^agent-/, '').replace(/\.jsonl$/, ''), entries: entry.entries, parsed: entry.parsed });
+            }
+            for (const file of [...cached.keys()]) {
+                if (!live.has(file)) {
+                    cached.delete(file);
+                }
+            }
+            return result;
+        },
+    };
+}
+
 /** Runs `job` every `ms`, never overlapping itself; `idle()` resolves when no run is in flight. */
 function everyWithoutOverlap(ms: number, job: () => Promise<void>): { stop(): void; idle(): Promise<void> } {
     let running: Promise<void> | null = null;
@@ -657,6 +725,7 @@ export async function runClaudeAgentMirror(opts: { agentId: string }): Promise<v
 
     // One parse of the transcript serves the start-up checks below and the bridge after them.
     const transcripts = createTranscriptReader(agent.cwd);
+    const subagentTranscripts = createSubagentTranscriptReader(agent.cwd);
     // Whatever the phone sent before this process started must never be typed into the Mac session.
     // The phone showed it as sent, so say once that it did not reach the Mac.
     session.skipExistingMessages((texts) => {
@@ -734,6 +803,7 @@ export async function runClaudeAgentMirror(opts: { agentId: string }): Promise<v
     const bridge = createPermissionBridge({
         readStatus: () => readSessionStatus(agent.pid),
         readEntries: () => transcripts.read(currentSessionId),
+        readSubagentEntries: () => subagentTranscripts.read(currentSessionId),
         openTerminal,
         openUserTerminal,
         onRoute,

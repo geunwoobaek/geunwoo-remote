@@ -55,6 +55,7 @@ import {
     classifyScreen,
     DIALOG_KEY_GAP_MS,
     dialogFingerprint,
+    isSubagentDialog,
     keysForPermission,
     keysForPlan,
     keysForQuestion,
@@ -62,15 +63,31 @@ import {
     readDialogFromScreen,
     readDialogProgress,
     screenMatchesPending,
+    screenMatchesSubagentPending,
     type DialogKind,
     type DialogProgress,
 } from './dialogs';
-import { findPendingToolUse, findToolUseOutcome, type PendingToolUse, type ToolUseOutcome } from './transcript';
+import { findPendingToolUse, findPendingToolUses, findToolUseOutcome, type PendingToolUse, type ToolUseOutcome } from './transcript';
 import type { ClaudeAgentStatus } from './types';
+
+/**
+ * One subagent's transcript (`<session>/subagents/agent-<id>.jsonl`), parsed: its last lines
+ * (enough for the pending call and its result), and `parsed`, how many lines were parsed in all
+ * (grows with every new line; `entries.length` when left out).
+ */
+export type SubagentTranscript = { id: string; entries: unknown[]; parsed?: number };
 
 export type PermissionBridgeDeps = {
     readStatus(): ClaudeAgentStatus | null;
     readEntries(): unknown[];
+    /**
+     * The session's subagent transcripts. A dialog a subagent asks (`· from the … agent`) is
+     * answerable from the phone only when exactly one of them holds an unanswered call that the
+     * dialog shows. Read while the session waits and while such a request is open, so it must be
+     * cheap to call again (parse only what was appended). Without it subagent dialogs stay
+     * "answer on the Mac".
+     */
+    readSubagentEntries?(): SubagentTranscript[];
     openTerminal(): Promise<AttachTerminal>;
     /**
      * Opens the Mac user's own pane running `claude attach` (cmux), or resolves null when there is
@@ -117,6 +134,12 @@ type OpenRequest = {
     createdAt: number;
     /** The transcript `tool_use` id of a transcript-keyed request, null for `screen:` keys. */
     toolUseId: string | null;
+    /** The subagent whose transcript holds `toolUseId`, null for the main transcript (and `screen:` keys). */
+    subagentId: string | null;
+    /** The dialog is one a subagent asks (`· from the … agent`), whatever the key. */
+    subagentDialog: boolean;
+    /** Lines parsed per subagent transcript when the request was made: a Mac answer to a `screen:` request is looked for after them. */
+    subagentParsed: Record<string, number>;
     /** The screen the request was made from. */
     screen: string;
     fingerprint: string;
@@ -134,8 +157,17 @@ type OpenRequest = {
  */
 type Step = ({ key: AttachKey } | { text: string }) & { expect?: (progress: DialogProgress) => boolean };
 
+/** An unanswered call a dialog is about, and the subagent whose transcript holds it (null: the session's own). */
+type Call = { pending: PendingToolUse; subagentId: string | null };
+
 /** Ticks without an outcome before a request whose dialog is gone is canceled. */
 const MAX_MISSES = 5;
+/**
+ * The same for a subagent's call. The session's own status says nothing about a background
+ * subagent: after an approval on the Mac its tool may run for minutes with the session idle, and
+ * the `tool_result` (the approval) is written only when it finishes.
+ */
+const MAX_SUBAGENT_MISSES = 600;
 const ANSWER_ON_MAC = 'answer-on-mac';
 const TYPING_FAILED = 'typing-failed';
 /** A `screen:` request whose call reached the transcript while its dialog was open: it now lives under the `tool_use` id. */
@@ -221,14 +253,53 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
     let screenRequests = 0;
     /** Old `screen:` key → transcript key, for a phone answer sent to a card before it moved. */
     const movedKeys = new Map<string, string>();
-    /** The last screen read while waiting: skipped while the same request is open and the transcript is unchanged. */
-    let lastSeen: { key: string; transcriptLength: number } | null = null;
+    /**
+     * The last screen read while waiting: skipped while the same request is open and no transcript
+     * (the session's or a subagent's) has grown. `seen` is their total line count.
+     */
+    let lastSeen: { key: string; seen: number } | null = null;
     let queue: Promise<unknown> = Promise.resolve();
 
     function enqueue<T>(job: () => Promise<T>): Promise<T> {
         const run = queue.then(job, job);
         queue = run.catch(() => undefined);
         return run;
+    }
+
+    /** The subagent transcripts, or [] without a reader or when it fails. */
+    function readSubagents(): SubagentTranscript[] {
+        try {
+            return deps.readSubagentEntries?.() ?? [];
+        } catch {
+            return [];
+        }
+    }
+
+    /** The entries holding the request's call: its subagent's transcript ([] once gone), else the session's. */
+    function entriesFor(request: OpenRequest, entries: unknown[], subagents: SubagentTranscript[]): unknown[] {
+        return request.subagentId === null
+            ? entries
+            : (subagents.find((subagent) => subagent.id === request.subagentId)?.entries ?? []);
+    }
+
+    /**
+     * The unanswered call the dialog on `screen` is about: the session's pending call when the
+     * dialog matches it (`screenMatchesPending`), else the one unanswered call, among those of
+     * every subagent's last message (parallel calls are asked one at a time, not last first),
+     * that a subagent dialog matches (`screenMatchesSubagentPending`). Two matching calls (the
+     * same command asked twice) are not provably one call: null.
+     */
+    function callOnScreen(screen: string, entries: unknown[], subagents: SubagentTranscript[]): Call | null {
+        const pending = findPendingToolUse(entries);
+        if (pending !== null && screenMatchesPending(screen, pending, cwdFor(entries, pending.id, deps.cwd))) {
+            return { pending, subagentId: null };
+        }
+        const hits = subagents.flatMap((subagent): Call[] =>
+            findPendingToolUses(subagent.entries)
+                .filter((asked) => screenMatchesSubagentPending(screen, asked, cwdFor(subagent.entries, asked.id, deps.cwd)))
+                .map((asked) => ({ pending: asked, subagentId: subagent.id })),
+        );
+        return hits.length === 1 ? hits[0] : null;
     }
 
     function markCompleted(request: OpenRequest, transcriptLength: number): void {
@@ -289,14 +360,34 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
     }
 
     /** How the request's call was answered, from the transcript; null while it has no result. */
-    function outcomeOf(request: OpenRequest, entries: unknown[]): ToolUseOutcome | null {
+    function outcomeOf(request: OpenRequest, entries: unknown[], subagents: SubagentTranscript[]): ToolUseOutcome | null {
         if (request.toolUseId !== null) {
-            return findToolUseOutcome(entries, request.toolUseId);
+            return findToolUseOutcome(entriesFor(request, entries, subagents), request.toolUseId);
         }
-        const later = toolUsesOf(entries.slice(request.transcriptLength)).find(({ toolUse, cwd }) =>
-            screenMatchesPending(request.screen, toolUse, cwd ?? cwdFor(entries, null, deps.cwd)),
-        );
-        return later === undefined ? null : findToolUseOutcome(entries, later.toolUse.id);
+        if (!request.subagentDialog) {
+            const later = toolUsesOf(entries.slice(request.transcriptLength)).find(({ toolUse, cwd }) =>
+                screenMatchesPending(request.screen, toolUse, cwd ?? cwdFor(entries, null, deps.cwd)),
+            );
+            return later === undefined ? null : findToolUseOutcome(entries, later.toolUse.id);
+        }
+        // A subagent dialog: a call it shows, in any subagent transcript, whose result was written
+        // after the request was made (the call itself may be older, e.g. when two subagents asked
+        // the same thing, or written only after the answer).
+        for (const subagent of subagents) {
+            const parsed = subagent.parsed ?? subagent.entries.length;
+            const grown = parsed - (request.subagentParsed[subagent.id] ?? 0);
+            if (grown <= 0) {
+                continue;
+            }
+            const fresh = subagent.entries.slice(Math.max(0, subagent.entries.length - grown));
+            for (const { toolUse, cwd } of toolUsesOf(subagent.entries)) {
+                const outcome = findToolUseOutcome(fresh, toolUse.id);
+                if (outcome !== null && screenMatchesSubagentPending(request.screen, toolUse, cwd ?? cwdFor(subagent.entries, null, deps.cwd))) {
+                    return outcome;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -304,8 +395,8 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
      * A tick while the session is `busy` is not a miss: after an approval on the Mac the tool is
      * running and its `tool_result` is written only when it finishes, however long that takes.
      */
-    function settle(request: OpenRequest, entries: unknown[], status: ClaudeAgentStatus | null): void {
-        const outcome = outcomeOf(request, entries);
+    function settle(request: OpenRequest, entries: unknown[], subagents: SubagentTranscript[], status: ClaudeAgentStatus | null): void {
+        const outcome = outcomeOf(request, entries, subagents);
         if (outcome !== null) {
             complete(request, { status: outcome.decision, decision: outcome.decision }, entries.length);
             return;
@@ -314,7 +405,7 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
             return;
         }
         request.misses += 1;
-        if (request.misses < MAX_MISSES) {
+        if (request.misses < (request.subagentDialog ? MAX_SUBAGENT_MISSES : MAX_MISSES)) {
             return;
         }
         if (request.refused) {
@@ -331,25 +422,26 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
      * standing for it (open, or just completed and still drawn), or null when no answerable dialog
      * is shown.
      */
-    function observe(screen: string, entries: unknown[]): string | null {
+    function observe(screen: string, entries: unknown[], subagents: SubagentTranscript[]): string | null {
         const fingerprint = dialogFingerprint(screen);
         if (!ANSWERABLE.includes(classifyScreen(screen)) || fingerprint === null) {
             return null;
         }
-        const pending = findPendingToolUse(entries);
-        const matched = pending !== null && screenMatchesPending(screen, pending, cwdFor(entries, pending.id, deps.cwd));
-        const existing = [...open.values()].find((request) => request.fingerprint === fingerprint || (matched && request.toolUseId === pending.id));
+        const call = callOnScreen(screen, entries, subagents);
+        const matched = call !== null;
+        const pending = call?.pending;
+        const existing = [...open.values()].find((request) => request.fingerprint === fingerprint || (matched && request.toolUseId === pending?.id));
         if (existing !== undefined) {
             existing.misses = 0;
-            const movable = matched && existing.toolUseId === null && !existing.refused && !open.has(pending.id) && !completedAt.has(pending.id);
-            return movable ? moveToToolUse(existing, pending) : existing.key;
+            const movable = matched && existing.toolUseId === null && !existing.refused && !open.has(call.pending.id) && !completedAt.has(call.pending.id);
+            return movable ? moveToToolUse(existing, call) : existing.key;
         }
         const completedScreen = matched ? undefined : completedScreens.get(fingerprint);
         if (completedScreen !== undefined && entries.length <= completedScreen.transcriptLength) {
             // Answered already and Claude Code has not moved on: the same dialog is still drawn.
             return completedScreen.key;
         }
-        const key = matched ? pending.id : `screen:${fingerprint}:${deps.now()}-${screenRequests++}`;
+        const key = matched ? call.pending.id : `screen:${fingerprint}:${deps.now()}-${screenRequests++}`;
         if (matched && completedAt.has(key)) {
             // Answered already and the call is still pending: the same dialog is still drawn.
             return key;
@@ -357,10 +449,13 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
         const read = matched ? null : readDialogFromScreen(screen);
         const request: OpenRequest = {
             key,
-            tool: matched ? pending.name : (read?.tool ?? 'Unknown'),
-            input: matched ? pending.input : (read?.input ?? {}),
+            tool: matched ? call.pending.name : (read?.tool ?? 'Unknown'),
+            input: matched ? call.pending.input : (read?.input ?? {}),
             createdAt: deps.now(),
-            toolUseId: matched ? pending.id : null,
+            toolUseId: matched ? call.pending.id : null,
+            subagentId: matched ? call.subagentId : null,
+            subagentDialog: isSubagentDialog(screen),
+            subagentParsed: Object.fromEntries(subagents.map((subagent) => [subagent.id, subagent.parsed ?? subagent.entries.length])),
             screen,
             fingerprint,
             transcriptLength: entries.length,
@@ -394,9 +489,10 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
      * old key carries no `toolUseId`, so the app does not fold it into the transcript row. No new
      * notification: it is the same dialog.
      */
-    function moveToToolUse(request: OpenRequest, pending: PendingToolUse): string {
+    function moveToToolUse(request: OpenRequest, call: Call): string {
+        const { pending, subagentId } = call;
         const oldKey = request.key;
-        const moved: OpenRequest = { ...request, key: pending.id, tool: pending.name, input: pending.input, toolUseId: pending.id };
+        const moved: OpenRequest = { ...request, key: pending.id, tool: pending.name, input: pending.input, toolUseId: pending.id, subagentId };
         open.delete(oldKey);
         open.set(moved.key, moved);
         movedKeys.set(oldKey, moved.key);
@@ -459,9 +555,11 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
     async function tick(): Promise<void> {
         const status = deps.readStatus();
         const entries = deps.readEntries();
+        const subagents = status === 'waiting' || [...open.values()].some((request) => request.subagentDialog) ? readSubagents() : [];
+        const seen = subagents.reduce((total, subagent) => total + (subagent.parsed ?? subagent.entries.length), entries.length);
         let shown: string | null = null;
         if (status === 'waiting') {
-            if (lastSeen !== null && lastSeen.transcriptLength === entries.length && open.has(lastSeen.key)) {
+            if (lastSeen !== null && lastSeen.seen === seen && open.has(lastSeen.key)) {
                 // Same open request, nothing written since: the dialog has not changed.
                 return;
             }
@@ -470,27 +568,33 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
                 // Cannot see the dialog: leave every request as it is.
                 return;
             }
-            shown = observe(screen, entries);
-            lastSeen = shown === null ? null : { key: shown, transcriptLength: entries.length };
+            shown = observe(screen, entries, subagents);
+            lastSeen = shown === null ? null : { key: shown, seen };
         } else {
             lastSeen = null;
         }
         for (const request of [...open.values()]) {
             if (request.key !== shown) {
-                settle(request, entries, status);
+                settle(request, entries, subagents, status);
             }
         }
     }
 
     /** The keys that answer `request` on `screen`, or null when any gate fails or nothing maps. */
-    function stepsFor(request: OpenRequest, response: PermissionResponse, screen: string, entries: unknown[]): Step[] | null {
+    function stepsFor(request: OpenRequest, response: PermissionResponse, screen: string, entries: unknown[], subagents: SubagentTranscript[]): Step[] | null {
         const kind = classifyScreen(screen);
         if (deps.readStatus() !== 'waiting' || dialogFingerprint(screen) !== request.fingerprint || kind !== kindOfTool(request.tool)) {
             return null;
         }
         if (request.toolUseId !== null) {
-            const pending = findPendingToolUse(entries);
-            if (pending?.id !== request.toolUseId || !screenMatchesPending(screen, pending, cwdFor(entries, pending.id, deps.cwd))) {
+            // The call must still be the pending one of the transcript that holds it, and the
+            // dialog a main dialog for a main call, a subagent dialog for a subagent's call.
+            const source = entriesFor(request, entries, subagents);
+            const pending = request.subagentId === null
+                ? findPendingToolUse(source)
+                : (findPendingToolUses(source).find((asked) => asked.id === request.toolUseId) ?? null);
+            const matches = request.subagentId === null ? screenMatchesPending : screenMatchesSubagentPending;
+            if (pending?.id !== request.toolUseId || !matches(screen, pending, cwdFor(source, pending.id, deps.cwd))) {
                 return null;
             }
         } else if (!isDeepStrictEqual(readDialogFromScreen(screen), { tool: request.tool, input: request.input })) {
@@ -561,7 +665,8 @@ export function createPermissionBridge(deps: PermissionBridgeDeps): PermissionBr
         try {
             const screen = await terminal.screen();
             entries = deps.readEntries();
-            const steps = stepsFor(request, response, screen, entries);
+            const subagents = request.subagentId === null ? [] : readSubagents();
+            const steps = stepsFor(request, response, screen, entries, subagents);
             if (steps === null || steps.length === 0) {
                 return notTyped();
             }

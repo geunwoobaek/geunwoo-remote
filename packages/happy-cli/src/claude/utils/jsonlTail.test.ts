@@ -26,6 +26,20 @@ describe('openJsonlTail', () => {
         expect(tail.readNew()).toEqual({ lines: ['{"a":3}'], reset: false });
     });
 
+    it('startWithin: starts at the first line beginning within the last bytes, then follows appends', () => {
+        writeFileSync(file, '{"a":1}\n{"a":2}\n{"a":3}\n');
+        // The last 12 bytes are `:2}\n{"a":3}\n`: the first whole line there is {"a":3}.
+        const tail = openJsonlTail(file, { startWithin: 12 });
+        expect(tail.readNew()).toEqual({ lines: ['{"a":3}'], reset: false });
+        appendFileSync(file, '{"a":4}\n');
+        expect(tail.readNew()).toEqual({ lines: ['{"a":4}'], reset: false });
+    });
+
+    it('startWithin: reads a file smaller than the window from the start', () => {
+        writeFileSync(file, '{"a":1}\n{"a":2}\n');
+        expect(openJsonlTail(file, { startWithin: 1024 }).readNew()).toEqual({ lines: ['{"a":1}', '{"a":2}'], reset: false });
+    });
+
     it('waits for the rest of a half-written line', () => {
         writeFileSync(file, '{"a":1}\n{"a":');
         const tail = openJsonlTail(file);

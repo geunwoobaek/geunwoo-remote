@@ -14,6 +14,7 @@ import {
     readDialogFromScreen,
     readDialogProgress,
     screenMatchesPending,
+    screenMatchesSubagentPending,
     screenSessionName,
     screenSize,
 } from './dialogs';
@@ -747,8 +748,19 @@ describe('readDialogFromScreen', () => {
         expect(readDialogFromScreen(withColours(screen(name)))).toEqual(expected);
     });
 
+    it('reads a permission dialog a subagent asks with the header suffix dropped', () => {
+        expect(readDialogFromScreen(screen('permission-subagent'))).toEqual({ tool: 'Write', input: { file_path: 'project/sub-note.txt' } });
+        const subBash = screen('permission-bash').replace(' Bash command\n', ' Bash command · from the general-purpose agent\n');
+        expect(readDialogFromScreen(subBash)).toEqual(readDialogFromScreen(screen('permission-bash')));
+    });
+
+    it('cannot read a dialog with the subagent suffix below its header', () => {
+        const printed = screen('permission-bash').replace(' Write test line to bash-out.txt and list the temp directory\n', ' Bash command · from the general-purpose agent\n');
+        expect(printed).not.toBe(screen('permission-bash'));
+        expect(readDialogFromScreen(printed)).toBeNull();
+    });
+
     it.each([
-        'permission-subagent',
         'question-multi',
         'question-multi-toggled',
         'question-multi-second',
@@ -881,5 +893,41 @@ describe('screenSize', () => {
         expect(screenSize('no rules here\n'.repeat(30))).toBeNull();
         expect(screenSize(`${'─'.repeat(30)}\n`.repeat(30))).toBeNull();
         expect(screenSize(`${'─'.repeat(80)}\n`.repeat(3))).toBeNull();
+    });
+});
+
+describe('screenMatchesSubagentPending', () => {
+    const subNote = '/Users/tester/project/sub-note.txt';
+    const subBash = () => screen('permission-bash').replace(' Bash command\n', ' Bash command · from the general-purpose agent\n');
+
+    it('matches a subagent dialog against the call in its own transcript, header suffix dropped', () => {
+        expect(screenMatchesSubagentPending(screen('permission-subagent'), pending('Write', { file_path: subNote }), CWD)).toBe(true);
+        expect(screenMatchesSubagentPending(subBash(), pending('Bash', { command: bashCommand }), CWD)).toBe(true);
+    });
+
+    it('keeps every other check: file, command, tool', () => {
+        expect(screenMatchesSubagentPending(screen('permission-subagent'), pending('Write', { file_path: '/Users/tester/project/other.txt' }), CWD)).toBe(false);
+        expect(screenMatchesSubagentPending(screen('permission-subagent'), pending('Edit', { file_path: subNote }), CWD)).toBe(false);
+        expect(screenMatchesSubagentPending(subBash(), pending('Bash', { command: `${bashCommand} && rm -rf /` }), CWD)).toBe(false);
+        expect(screenMatchesSubagentPending(screen('permission-subagent'), pending('Agent', { prompt: 'x' }), CWD)).toBe(false);
+    });
+
+    it('never matches a main dialog, nor a suffix printed below the header', () => {
+        expect(screenMatchesSubagentPending(screen('permission-bash'), pending('Bash', { command: bashCommand }), CWD)).toBe(false);
+        const printed = screen('permission-bash').replace(' Write test line to bash-out.txt and list the temp directory\n', ' Bash command · from the general-purpose agent\n');
+        expect(printed).not.toBe(screen('permission-bash'));
+        expect(screenMatchesSubagentPending(printed, pending('Bash', { command: bashCommand }), CWD)).toBe(false);
+    });
+
+    it('real captures: a subagent rm dialog with its warning block, and a subagent Write', () => {
+        const rm = 'cd /Users/tester/project && rm -f a-*/b/*';
+        expect(screenMatchesSubagentPending(screen('permission-subagent-bash-rm'), pending('Bash', { command: rm }), CWD)).toBe(true);
+        expect(readDialogFromScreen(screen('permission-subagent-bash-rm'))).toEqual({ tool: 'Bash', input: { command: rm } });
+        expect(screenMatchesSubagentPending(screen('permission-subagent-write-parallel'), pending('Write', { file_path: subNote }), CWD)).toBe(true);
+        expect(screenMatchesSubagentPending(screen('permission-subagent-bash-rm'), pending('Write', { file_path: subNote }), CWD)).toBe(false);
+    });
+
+    it('leaves screenMatchesPending refusing subagent dialogs', () => {
+        expect(screenMatchesPending(subBash(), pending('Bash', { command: bashCommand }), CWD)).toBe(false);
     });
 });

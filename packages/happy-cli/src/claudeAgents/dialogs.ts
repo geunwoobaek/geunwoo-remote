@@ -465,20 +465,29 @@ function readQuestion(region: string[], options: Option[]): ScreenDialog | null 
  * The open dialog read from the screen alone, for when the transcript does not hold its tool call
  * yet: the tool name and target of a permission dialog, the one question of a lone question
  * dialog, or `{ plan: '' }` for an untouched plan dialog (the plan text is not read off the
- * screen). Null whenever any part cannot be read exactly: several question tabs, a touched
- * dialog, a truncated command, an unknown header or wording, a subagent's dialog, or a screen
- * that may hold a dialog drawn inside another.
+ * screen). A permission dialog a subagent asks is read the same way with the `· from the … agent`
+ * suffix dropped from its header line. Null whenever any part cannot be read exactly: several
+ * question tabs, a touched dialog, a truncated command, an unknown header or wording, the subagent
+ * suffix anywhere but a permission dialog's header line, or a screen that may hold a dialog drawn
+ * inside another.
  */
 export function readDialogFromScreen(screen: string): ScreenDialog | null {
     const parsed = parseScreen(screen);
     const { kind, options, ask } = analyse(parsed);
     const { region } = parsed;
-    if (region.some((line) => SUBAGENT_HEADER.test(line))) {
+    const [header, ...rest] = region;
+    if (rest.some((line) => SUBAGENT_HEADER.test(line))) {
+        return null;
+    }
+    const subagent = header !== undefined && SUBAGENT_HEADER.test(header);
+    if (subagent && kind !== 'permission') {
         return null;
     }
     switch (kind) {
         case 'permission':
-            return looksStacked(parsed, kind, ask) ? null : readPermission(region, ask);
+            return looksStacked(parsed, kind, ask)
+                ? null
+                : readPermission(subagent ? [header.replace(SUBAGENT_HEADER, '').trim(), ...rest] : region, ask);
         case 'question':
             return looksStacked(parsed, kind, null) ? null : readQuestion(region, options);
         case 'plan':
@@ -545,9 +554,38 @@ export function readDialogProgress(screen: string): DialogProgress {
  */
 export function screenMatchesPending(screen: string, pending: PendingToolUse, cwd: string): boolean {
     const parsed = parseScreen(screen);
+    if (parsed.region.some((line) => SUBAGENT_HEADER.test(line))) {
+        return false;
+    }
+    return regionMatchesPending(parsed, parsed.region, pending, cwd);
+}
+
+/**
+ * Gate ④ for a dialog a subagent asks (`Bash command · from the general-purpose agent`), against
+ * `pending` read from that subagent's own transcript (`<session>/subagents/agent-*.jsonl`, whose
+ * lines carry the subagent's `cwd`). Only the header line right under the top rule may carry the
+ * `· from the … agent` suffix; with it dropped, the dialog must pass every check of
+ * `screenMatchesPending`. A suffix anywhere else (a command or preview printing it) never matches.
+ */
+export function screenMatchesSubagentPending(screen: string, pending: PendingToolUse, cwd: string): boolean {
+    const parsed = parseScreen(screen);
+    const [header, ...rest] = parsed.region;
+    if (header === undefined || !SUBAGENT_HEADER.test(header) || rest.some((line) => SUBAGENT_HEADER.test(line))) {
+        return false;
+    }
+    return regionMatchesPending(parsed, [header.replace(SUBAGENT_HEADER, '').trim(), ...rest], pending, cwd);
+}
+
+/** Whether the open dialog is one a subagent asks: its header line carries `· from the … agent`. */
+export function isSubagentDialog(screen: string): boolean {
+    const header = parseScreen(screen).region[0];
+    return header !== undefined && SUBAGENT_HEADER.test(header);
+}
+
+/** `screenMatchesPending` on `region`: the parsed dialog's lines, its header possibly rewritten. */
+function regionMatchesPending(parsed: ParsedScreen, region: string[], pending: PendingToolUse, cwd: string): boolean {
     const { kind, options, ask } = analyse(parsed);
-    const { region } = parsed;
-    if (pending.name === 'Task' || pending.name === 'Agent' || region.some((line) => SUBAGENT_HEADER.test(line))) {
+    if (pending.name === 'Task' || pending.name === 'Agent') {
         return false;
     }
     if ((kind === 'permission' || kind === 'question') && looksStacked(parsed, kind, ask)) {

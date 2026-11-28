@@ -13,6 +13,15 @@ export type JsonlTail = {
     readNew(): JsonlTailRead;
 };
 
+export type JsonlTailOptions = {
+    /**
+     * Start from the first line that begins within this many bytes of the file's end instead of
+     * from the start, whenever reading starts over (the first read, or after a reset). For readers
+     * that only need what was written last.
+     */
+    startWithin?: number;
+};
+
 /**
  * Follows one append-only JSONL file (a Claude Code transcript) by byte offset, so a poll reads
  * only what was appended since the last one instead of the whole file: transcripts of long
@@ -24,7 +33,7 @@ export type JsonlTail = {
  * just before the offset (rewritten in place), it is read again from the start and `reset` is set.
  * A missing file reads as nothing and starts over once it shows up.
  */
-export function openJsonlTail(file: string): JsonlTail {
+export function openJsonlTail(file: string, options: JsonlTailOptions = {}): JsonlTail {
     let offset = 0;
     let inode: number | null = null;
 
@@ -47,6 +56,9 @@ export function openJsonlTail(file: string): JsonlTail {
                     reset = true;
                 }
                 inode = ino;
+                if (offset === 0 && options.startWithin !== undefined) {
+                    offset = lineStartWithin(fd, size, options.startWithin);
+                }
                 if (size === offset) {
                     return { lines: [], reset };
                 }
@@ -68,6 +80,17 @@ export function openJsonlTail(file: string): JsonlTail {
             }
         },
     };
+}
+
+/** The start of the first line beginning within the last `within` bytes; 0 for a smaller file, `size` when no line starts there. */
+function lineStartWithin(fd: number, size: number, within: number): number {
+    if (size <= within) {
+        return 0;
+    }
+    const tail = Buffer.alloc(within);
+    const got = readFully(fd, tail, size - within);
+    const newline = tail.subarray(0, got).indexOf(0x0a);
+    return newline === -1 ? size : size - within + newline + 1;
 }
 
 function newlineBefore(fd: number, offset: number): boolean {

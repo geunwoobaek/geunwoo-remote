@@ -54,9 +54,19 @@ function messageIdOf(entry: Record<string, unknown>): string | null {
  * so every line of that message is considered.
  */
 export function findPendingToolUse(entries: unknown[]): PendingToolUse | null {
+    return findPendingToolUses(entries).at(-1) ?? null;
+}
+
+/**
+ * Every `tool_use` of the last assistant message that has no matching user `tool_result`, in
+ * order. Several when the model made parallel calls: Claude Code then asks about them one at a
+ * time, and the one asked about need not be the last (measured: a subagent's Bash asked while its
+ * later Write waited).
+ */
+export function findPendingToolUses(entries: unknown[]): PendingToolUse[] {
     const lastAssistant = entries.filter(isAssistant).at(-1);
     if (lastAssistant === undefined) {
-        return null;
+        return [];
     }
     const messageId = messageIdOf(lastAssistant);
     const lastMessageEntries = entries.filter(
@@ -67,18 +77,14 @@ export function findPendingToolUse(entries: unknown[]): PendingToolUse | null {
     const answered = new Set(
         entries.flatMap(toolResultsOf).map((block) => block.tool_use_id),
     );
-    const pending = lastMessageEntries
+    return lastMessageEntries
         .flatMap(blocksOf)
         .filter((block) => block.type === 'tool_use' && typeof block.id === 'string' && !answered.has(block.id))
-        .at(-1);
-
-    return pending === undefined
-        ? null
-        : {
+        .map((pending) => ({
             id: pending.id as string,
             name: typeof pending.name === 'string' ? pending.name : '',
             input: isRecord(pending.input) ? pending.input : {},
-        };
+        }));
 }
 
 function resultText(content: unknown): string {
